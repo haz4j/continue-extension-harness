@@ -51,3 +51,16 @@ for p in files:
                 print("   " + key + ":", len(v))
             elif isinstance(v, dict):
                 print("   " + key + " под-ключи:", list(v.keys())[:8])
+        hist = d.get("history")
+        if isinstance(hist, list):
+            lens = []
+            for item in hist[-5:]:
+                if not isinstance(item, dict):
+                    continue
+                logs = item.get("promptLogs")
+                if isinstance(logs, list) and logs and isinstance(logs[0], dict):
+                    text = logs[0].get("prompt")
+                    if isinstance(text, str):
+                        lens.append(len(text))
+            if lens:
+                print("   длины последних promptLogs (симв.):", lens)
