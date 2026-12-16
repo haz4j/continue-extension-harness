@@ -284,40 +284,40 @@ try:
                         args.append("--console=plain")
                     out, is_err = run_cli(["./gradlew"] + args, cwd=root, timeout=GRADLE_TIMEOUT_SEC)
                 elif name == "git_exec":
-args = parse_args_list(tool_args.get("args", []))
-if args and args[0] == "git":
-args = args[1:]
-out, is_err = run_cli(["git"] + args, cwd=root, timeout=GIT_TIMEOUT_SEC)
-elif name == "file_read":
-out, is_err = handle_file_read(
-tool_args["path"], tool_args.get("start_line", 1), tool_args.get("end_line")
-)
-elif name == "file_replace":
-out, is_err = handle_file_replace(
-tool_args["path"], tool_args["old_text"], tool_args["new_text"]
-)
-elif name == "file_write":
-out, is_err = handle_file_write(tool_args["path"], tool_args["content"])
-else:
-out, is_err = f"Unknown tool: {name}", True
-send({
-"jsonrpc": "2.0",
-"id": req_id,
-"result": {
-"content": [{"type": "text", "text": out}],
-"isError": is_err
-}
-})
-except Exception as e:
-err_trace = traceback.format_exc()
-log(f"TOOL EXCEPTION ({name}):\n{err_trace}\n{'-'*50}")
-send({
-"jsonrpc": "2.0",
-"id": req_id,
-"result": {
-"content": [{"type": "text", "text": f"{type(e).name}: {e}"}],
-"isError": True
-}
-})
+                    args = parse_args_list(tool_args.get("args", []))
+                    if args and args[0] == "git":
+                        args = args[1:]
+                    out, is_err = run_cli(["git"] + args, cwd=root, timeout=GIT_TIMEOUT_SEC)
+                elif name == "file_read":
+                    out, is_err = handle_file_read(
+                        tool_args["path"], tool_args.get("start_line", 1), tool_args.get("end_line")
+                    )
+                elif name == "file_replace":
+                    out, is_err = handle_file_replace(
+                        tool_args["path"], tool_args["old_text"], tool_args["new_text"]
+                    )
+                elif name == "file_write":
+                    out, is_err = handle_file_write(tool_args["path"], tool_args["content"])
+                else:
+                    out, is_err = f"Unknown tool: {name}", True
+                send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": out}],
+                        "isError": is_err
+                    }
+                })
+            except Exception as e:
+                err_trace = traceback.format_exc()
+                log(f"TOOL EXCEPTION ({name}):\n{err_trace}\n{'-'*50}")
+                send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"{type(e).name}: {e}"}],
+                        "isError": True
+                    }
+                })
 except Exception:
-log(f"FATAL SERVER CRASH:\n{traceback.format_exc()}\n{'='*50}")
+    log(f"FATAL SERVER CRASH:\n{traceback.format_exc()}\n{'='*50}")
