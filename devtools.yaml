@@ -1,0 +1,11 @@
+name: DevTools
+version: 1.0.0
+schema: v1
+mcpServers:
+  - name: devtools
+    command: python3
+    args:
+      - -u
+      - .continue/mcp/dev_tools_mcp.py
+    requestOptions:
+      timeout: 1800000
