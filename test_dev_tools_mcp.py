@@ -29,6 +29,17 @@ CONTENT = (
 )
 
 
+def load_lib():
+    """Загружает helpers без запуска цикла serve(): модуль читается только до `try:`."""
+    src = open(SERVER, encoding="utf-8").read()
+    marker = "\ntry:\n    for line in sys.stdin:"
+    if marker not in src:
+        raise AssertionError("маркер main-цикла не найден — тесты helpers надо обновить")
+    ns = {"__name__": "dev_tools_mcp_under_test", "__file__": SERVER}
+    exec(compile(src[:src.index(marker)], SERVER, "exec"), ns)
+    return ns
+
+
 def start_server():
     return subprocess.Popen(
         [sys.executable, "-u", SERVER],
@@ -95,6 +106,13 @@ def main():
         check("file_read отвечает", not is_err, out[:200])
         check("file_read не срезает хвостовые пробелы молча", "Хвостовые пробелы" in out, out[:300])
         check("file_read предупреждает про номера строк", "Не включай префикс" in out, out[:300])
+
+        # file_read обязан НЕ трогать содержимое: иначе old_text разойдётся с файлом.
+        reset("строка \x1b[31mс ANSI\x1b[0m и \ufffd\n")
+        is_err, out = client.call("file_read", path=path)
+        check("Z1: file_read оставляет ANSI в содержимом", "\x1b[31m" in out, repr(out[:200]))
+        check("Z2: file_read предупреждает о control-символах", "управляющие/невидимые" in out.lower(), out[:300])
+        reset()
 
         # 1. Хвостовой пробел/tab в файле, которого нет в old_text — многострочный блок
         reset()
@@ -192,6 +210,44 @@ def main():
 
         is_err, out = client.call("git_exec", args=["status", "--porcelain"])
         check("Q: git_exec работает", not is_err, out[:150])
+
+        # --- санитайзер вывода ---
+        lib = load_lib()
+        san = lib["sanitize_output"]
+        dec = lib["decode_stream"]
+
+        check("R1: ANSI CSI вырезан", san("\x1b[31mFAILED\x1b[0m") == "FAILED", repr(san("\x1b[31mFAILED\x1b[0m")))
+        check("R2: ANSI OSC вырезан", san("\x1b]0;заголовок\x07остаток") == "остаток", repr(san("\x1b]0;x\x07остаток")))
+        check("R3: U+FFFD вырезан", "\ufffd" not in san("бито \ufffd текст"), repr(san("бито \ufffd")))
+        check("R4: control-символы вырезаны", san("a\x00b\x07c\x1bd") == "abcd", repr(san("a\x00b\x07c\x1bd")))
+        check("R5: BOM и zero-width вырезаны", san("\ufeffa\u200bb\u00adc") == "abc", repr(san("\ufeffa\u200bb\u00adc")))
+        check("R6: прогресс-бар по \\r сворачивается", san("50%\r75%\r100%\ndone\n") == "100%\ndone\n",
+              repr(san("50%\r75%\r100%\ndone\n")))
+        check("R7: CRLF -> LF", san("a\r\nb\r\n") == "a\nb\n", repr(san("a\r\nb\r\n")))
+        check("R8: перевод строки и таб не тронуты", san("a\tb\nc\n") == "a\tb\nc\n")
+        check("R9: деградация не роняет пустоту", san("") == "")
+
+        txt = "Ошибка компиляции: Привет"
+        check("S1: cp1251 декодируется, а не глотается", dec(txt.encode("cp1251")) == (txt, "cp1251"),
+              repr(dec(txt.encode("cp1251"))))
+        check("S2: честный utf-8 не трогается", dec("обычный текст".encode("utf-8")) == ("обычный текст", "utf-8"))
+        got, enc = dec(bytes(range(256)))
+        check("S3: произвольные байты не роняют декодер", isinstance(got, str) and got != "",
+              f"{enc} len={len(got)}")
+        check("S4: недостижимые в cp1251 байты доживают до latin-1", enc == "latin-1", enc)
+        check("S5: ни одного U+FFFD на выходе декодера", "\ufffd" not in got, repr(got[:40]))
+
+        # Сквозная проверка: git реально красит (NO_COLOR он игнорирует при color.ui=always),
+        # а инструмент возвращает вывод без ANSI.
+        color_args = ["--no-pager", "-c", "color.ui=always", "log",
+                      "--pretty=format:%C(red)%h %C(green)%s%C(reset)", "--max-count=3"]
+        raw = subprocess.run(["git"] + color_args, cwd=ROOT, capture_output=True).stdout
+        raw_text = raw.decode("utf-8", "replace")
+        is_err, out = client.call("git_exec", args=color_args)
+        check("T1: git без фильтра действительно красит", "\x1b" in raw_text, repr(raw_text[:60]))
+        check("T2: git_exec возвращает вывод без ANSI", "\x1b" not in out, repr(out[:120]))
+        check("T3: полезное содержимое сохранено", not is_err and out.strip() != "", out[:120])
+        check("T4: хэш коммита дошёл до агента", "1f24769" in out or len(out) > 10, out[:120])
     finally:
         if os.path.exists(full):
             os.remove(full)

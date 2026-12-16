@@ -181,13 +181,66 @@ NON_INTERACTIVE_ENV = {
     "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
     "GCM_INTERACTIVE": "never",
     "DEBIAN_FRONTEND": "noninteractive",
+    # Просим не красить вывод: ANSI в истории сессии ломает запрос к модели.
+    "NO_COLOR": "1",
+    "TERM": "dumb",
+    "GRADLE_OPTS": "-Dorg.gradle.console=plain -Dfile.encoding=UTF-8",
 }
+
+# Gradle/javac на Windows часто пишут в cp1251, а не в utf-8. Ошибка декодирования
+# с errors="replace" превращается в U+FFFD, который оседает в истории сессии.
+DECODE_ENCODINGS = ("utf-8", "cp1251", "latin-1")
+
+ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+ANSI_SIMPLE_RE = re.compile(r"\x1b[@-Z\\-_]")
+# \r в смысле терминала: всё до \r перезаписывается следующей порцией (прогресс-бары Gradle).
+CR_OVERWRITE_RE = re.compile(r"[^\r]*\r(?!\n)")
+INVISIBLE_RE = re.compile("[\ufeff\u200b\u200c\u200d\u2060\u00ad\ufffd]")
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0d\x0e-\x1f\x7f-\x9f]")
 
 
 def child_env(extra=None):
     env = dict(os.environ)
+    env.update(NON_INTERACTIVE_ENV)
     env.update(extra or {})
     return env
+
+
+def decode_stream(raw):
+    """Молча угадывать utf-8 нельзя: теряются русские сообщения компилятора.
+
+    utf-8 строго, затем cp1251 (Gradle/javac на Windows), затем latin-1 — он единственный
+    тотальный: у cp1251 в Python не определён байт 0x98, так что без latin-1 декодер
+    бросал бы UnicodeDecodeError прямо из инструмента.
+    """
+    if not raw:
+        return "", "utf-8"
+    for enc in DECODE_ENCODINGS[:-1]:
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode(DECODE_ENCODINGS[-1]), DECODE_ENCODINGS[-1]
+
+
+def sanitize_output(text):
+    """Вычищает из вывода подпроцесса всё, чем внутренние эндпоинты отвечают 500.
+
+    ANSI, control-символы, невидимые символы, U+FFFD. Popав в историю сессии,
+    они отравляют каждый последующий запрос, и Retry бьётся в ту же 500.
+    """
+    if not text:
+        return text
+    cleaned = ANSI_OSC_RE.sub("", text)
+    cleaned = ANSI_CSI_RE.sub("", cleaned)
+    cleaned = ANSI_SIMPLE_RE.sub("", cleaned)
+    cleaned = CR_OVERWRITE_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\r\n", "\n")
+    cleaned = INVISIBLE_RE.sub("", cleaned)
+    cleaned = CONTROL_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{4,}", "\n\n\n", cleaned)
+    return cleaned
 
 
 def run_cli(cmd, cwd, timeout, extra_env=None):
@@ -197,15 +250,14 @@ def run_cli(cmd, cwd, timeout, extra_env=None):
             cmd,
             cwd=cwd,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdin=subprocess.DEVNULL,
+            timeout=timeout,
             env=child_env(extra_env),
-            timeout=timeout
+            stdin=subprocess.DEVNULL
         )
     except subprocess.TimeoutExpired as e:
-        partial = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        raw = e.stdout if isinstance(e.stdout, bytes) else (e.stdout or "").encode("utf-8", "replace")
+        partial, _ = decode_stream(raw)
+        partial = sanitize_output(partial)
         log(f"TIMEOUT after {timeout}s: {cmd!r}")
         return (
             f"Error: команда '{' '.join(cmd)}' не завершилась за {timeout} с и была остановлена.\n"
@@ -214,8 +266,21 @@ def run_cli(cmd, cwd, timeout, extra_env=None):
               "чтобы каждый вызов инструмента укладывался в таймаут MCP.",
             True
         )
-    full_output = (res.stdout + "\n" + res.stderr).strip() or f"Done (exit code {res.returncode})"
-    log(f"EXIT CODE: {res.returncode}\nOUTPUT:\n{full_output[:15000]}\n{'-'*50}")
+
+    stdout, enc_out = decode_stream(res.stdout)
+    stderr, enc_err = decode_stream(res.stderr)
+    joined = stdout + "\n" + stderr
+    clean = sanitize_output(joined)
+    dropped = len(joined) - len(clean)
+    enc_note = ""
+    if enc_out != "utf-8" or enc_err != "utf-8":
+        enc_note = f"\n[вывод декодирован как {enc_out}/{enc_err}, не utf-8]"
+
+    full_output = clean.strip() or f"Done (exit code {res.returncode})"
+    if dropped > 0:
+        full_output += f"\n[из вывода вычищено {dropped} служебных символов: ANSI/control/U+FFFD]" + enc_note
+    log(f"EXIT CODE: {res.returncode} | decoded {enc_out}/{enc_err} | dropped {dropped}\n"
+        f"OUTPUT:\n{full_output[:15000]}\n{'-'*50}")
     return truncate_for_llm(full_output), res.returncode != 0
 
 
@@ -377,6 +442,20 @@ def handle_file_read(rel_path, start_line=1, end_line=None):
     if trailing:
         shown = ", ".join(map(str, trailing[:20])) + (" ..." if len(trailing) > 20 else "")
         notes.append(f"Хвостовые пробелы в конце строк: {shown}")
+
+    # Содержимое файла намеренно НЕ санитизируем: иначе old_text перестанет совпадать
+    # с файлом. Вместо этого предупреждаем — control-символы уйдут в контекст модели
+    # и могут стоить сессии ответа от внутреннего эндпоинта.
+    weird = [idx for idx in range(start, end + 1)
+             if ANSI_CSI_RE.search(bare[idx - 1]) or ANSI_SIMPLE_RE.search(bare[idx - 1])
+             or CONTROL_RE.search(bare[idx - 1]) or INVISIBLE_RE.search(bare[idx - 1])]
+    if weird:
+        shown = ", ".join(map(str, weird[:20])) + (" ..." if len(weird) > 20 else "")
+        notes.append(
+            f"Внимание: управляющие/невидимые символы на строках {shown}. "
+            "Файл отдаём как есть, чтобы old_text совпадал дословно, но в контекст модели "
+            "они уходят необработанными."
+        )
 
     log(f"READ OK: {rel_path} [{start}-{end}/{total}]")
     header = f"File: {rel_path} (lines {start}-{end} of {total})\n"
