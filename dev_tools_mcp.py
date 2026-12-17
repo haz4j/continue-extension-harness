@@ -91,9 +91,21 @@ def safe_send(msg):
 
 def require(args, key, tool):
     if key not in args or args[key] is None:
+        spec = next((t for t in TOOLS if t["name"] == tool), None)
+        required = ((spec or {}).get("inputSchema") or {}).get("required") or [key]
+        missing = [k for k in required if args.get(k) is None]
+        template = {k: f"<{k}>" for k in required}
+        hint = ""
+        if tool == "file_replace":
+            hint = (
+                " Если old_text/new_text длинные и ответ модели обрывается по лимиту "
+                "maxTokens, сократи фрагмент до одной уникальной строки или перезапиши "
+                "файл через devtools_file_write. Повторять тот же неполный вызов не нужно."
+            )
         raise ValueError(
-            f"{tool}: обязателен параметр '{key}'. Пришло ключей: {sorted(args)}. "
-            "Не вызывай инструмент без обязательных аргументов."
+            f"{tool}: не хватает обязательных параметров {missing}. "
+            f"Пришло ключей: {sorted(args)}. "
+            f"Шаблон вызова: {json.dumps(template, ensure_ascii=False)}.{hint}"
         )
     return args[key]
 
