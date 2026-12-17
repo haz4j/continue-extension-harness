@@ -168,6 +168,15 @@ def main():
     print("Токенов в нём (по usage сервера): %s" % (lo_tokens if lo_tokens else "usage не вернулся"))
     print("Первый отвергнутый: %d символов" % hi)
     print("Нижняя оценка max_model_len: >= %d токенов (шаг поиска %d симв.)" % (est + args.max_tokens, args.step))
+    if lo_tokens is None:
+        print()
+        print("ВНИМАНИЕ: сервер не вернул usage.prompt_tokens, точные токены неизвестны.")
+        print("Переводить порог из символов в токены нельзя: повторяющийся SEED")
+        print("сжимается токенизатором в разы плотнее живого текста, поэтому предел")
+        print("в символах завышен. Настоящий лимит обычно написан в тексте ошибки")
+        print("сервера (body_hint выше) — например, 'maximum context length is N tokens'.")
+        print("Ориентируйся на него, а не на --step-оценку.")
+        return 0
     print()
     ctx = int(est * 0.9 // 1000) * 1000
     mt = 4096 if ctx >= 24000 else 3000
